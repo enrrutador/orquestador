@@ -620,6 +620,19 @@ export async function browserKey(key: string): Promise<void> {
   await store.live.page.waitForTimeout(500);
 }
 
+export async function browserGoto(url: string): Promise<boolean> {
+  if (!store.live) return false;
+  try {
+    await store.live.page.goto(url, {
+      waitUntil: "domcontentloaded",
+      timeout: 45000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function getCdp(): Promise<import("playwright-core").CDPSession | null> {
   if (!store.live) return null;
   if (!store.live.cdp) {
