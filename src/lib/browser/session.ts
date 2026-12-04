@@ -33,6 +33,31 @@ if (process.env.BROWSER_DEBUG === "1" && !process.env.DEBUG) {
   process.env.DEBUG = "pw:browser";
 }
 
+// Plataforma: en Android (Termux) el navegador usa el conjunto de
+// arranque cerrado elegido el 2026-11-22 — modo suave + sin
+// aislamiento de sitio por defecto, y entrada liviana — porque el
+// Chromium del teléfono muere al levantar procesos nuevos en la
+// comprobación de Facebook. Cada pieza se puede apagar explícitamente
+// poniendo su variable en "0"; fuera de Android el default no cambia.
+export const ES_ANDROID =
+  process.platform === "android" || !!process.env.TERMUX_VERSION;
+
+const SUAVE =
+  process.env.BROWSER_SUAVE === "1" ||
+  (ES_ANDROID && process.env.BROWSER_SUAVE !== "0");
+
+const SIN_AISLAMIENTO =
+  process.env.BROWSER_SIN_AISLAMIENTO === "1" ||
+  (ES_ANDROID && process.env.BROWSER_SIN_AISLAMIENTO !== "0");
+
+// Primera página que abre el navegador. BROWSER_URL_INICIAL la fija
+// el entorno; si no, Android entra por la versión móvil de Facebook
+// (m.facebook.com: la superficie liviana donde el flujo del ejecutor
+// ya se verificó a mano) y el resto por la principal.
+export const URL_INICIAL =
+  process.env.BROWSER_URL_INICIAL ||
+  (ES_ANDROID ? "https://m.facebook.com/" : "https://www.facebook.com/");
+
 /**
  * Navegador de la app — modalidad 100% navegador.
  *
@@ -217,12 +242,6 @@ interface LiveSession {
   browser?: import("playwright-core").Browser;
   /** Muestreador de memoria del diagnóstico, activo con la sesión. */
   sampler?: ReturnType<typeof setInterval>;
-  /** Última URL http(s) de la pestaña activa (para retomar el checkpoint). */
-  lastUrl?: string;
-  /** Evita reentradas mientras se rehace la página. */
-  recovering?: boolean;
-  /** Páginas rehechas en esta sesión (tope anti-bucle). */
-  pageRecoveries?: number;
 }
 
 const globalRef = globalThis as unknown as {
@@ -232,12 +251,6 @@ const globalRef = globalThis as unknown as {
     stopRequested: boolean;
     /** Reaperturas automáticas seguidas; frena bucles de cierres. */
     relaunchCount: number;
-    /** Última URL viva, para volver al checkpoint tras un cierre. */
-    lastUrl: string | null;
-    /** Cierres con la comprobación de Facebook en pantalla. */
-    checkpointCrashes: number;
-    /** true si la app retiene el wake lock de Termux. */
-    wakeLockHeld: boolean;
   };
 };
 if (!globalRef.__orquestadorBrowser) {
@@ -245,221 +258,11 @@ if (!globalRef.__orquestadorBrowser) {
     live: null,
     stopRequested: false,
     relaunchCount: 0,
-    lastUrl: null,
-    checkpointCrashes: 0,
-    wakeLockHeld: false,
   };
 }
 const store = globalRef.__orquestadorBrowser;
 
 const VIEWPORT = { width: 412, height: 915 };
-const FACEBOOK_HOME = "https://www.facebook.com/";
-
-function esAndroid(): boolean {
-  return process.platform === "android" || Boolean(process.env.PREFIX);
-}
-
-function urlNavegable(url: string): boolean {
-  return /^https?:\/\//i.test(url);
-}
-
-function urlDe(page: Page): string {
-  try {
-    return page.url();
-  } catch {
-    return "";
-  }
-}
-
-/** Ejecuta un comando corto del sistema sin romper la sesión si falla. */
-async function comando(
-  cmd: string,
-  args: string[]
-): Promise<{ ok: boolean; out: string; error?: string }> {
-  try {
-    const { execFile } = await import("child_process");
-    return await new Promise((resolve) => {
-      execFile(cmd, args, { timeout: 5000 }, (error, stdout, stderr) => {
-        if (error) {
-          resolve({
-            ok: false,
-            out: "",
-            error: `${String(error)}${stderr ? `: ${String(stderr).trim()}` : ""}`,
-          });
-        } else {
-          resolve({ ok: true, out: String(stdout).trim() });
-        }
-      });
-    });
-  } catch (error) {
-    return { ok: false, out: "", error: String(error) };
-  }
-}
-
-let androidReleaseCache: string | null = null;
-async function androidRelease(): Promise<string> {
-  if (!esAndroid()) return "";
-  if (androidReleaseCache !== null) return androidReleaseCache;
-  const res = await comando("getprop", ["ro.build.version.release"]);
-  androidReleaseCache = res.ok ? res.out : "";
-  return androidReleaseCache;
-}
-
-let commitCache: string | null = null;
-async function commitActual(): Promise<string> {
-  if (commitCache !== null) return commitCache;
-  const res = await comando("git", ["rev-parse", "--short", "HEAD"]);
-  commitCache = res.ok ? res.out : "";
-  return commitCache;
-}
-
-/**
- * Wake lock de Termux: cuando el dueño mira el panel desde Chrome, Termux
- * queda en segundo plano y Android 12+ mata los procesos hijos que gastan
- * CPU (justo lo que hace la comprobación de Facebook). El wake lock no es
- * una bala de plata, pero mantiene la app y sus hijos despiertos. Requiere
- * el paquete termux-api y la app Termux:API.
- */
-async function asegurarWakeLock(): Promise<void> {
-  if (!esAndroid() || store.wakeLockHeld) return;
-  const res = await comando("termux-wake-lock", []);
-  store.wakeLockHeld = res.ok;
-  diag(
-    "wake-lock",
-    res.ok
-      ? { ok: true }
-      : { ok: false, error: res.error, ayuda: "pkg install termux-api + app Termux:API" }
-  );
-}
-
-async function liberarWakeLock(): Promise<void> {
-  if (!esAndroid() || !store.wakeLockHeld) return;
-  const res = await comando("termux-wake-unlock", []);
-  if (res.ok) store.wakeLockHeld = false;
-  diag("wake-unlock", res.ok ? { ok: true } : { ok: false, error: res.error });
-}
-
-function avisoProcesosAndroid(release: string): string {
-  const mayor = Number.parseInt(release, 10);
-  if (!Number.isFinite(mayor) || mayor < 12) return "";
-  if (mayor >= 14) {
-    return "Android está matando los procesos del navegador. Activá Ajustes → Sistema → Opciones de desarrollador → «Deshabilitar restricciones de procesos hijos» y volvé a abrir el navegador.";
-  }
-  return "Android 12/13 está matando los procesos del navegador. Desactivá el «phantom process killer» por ADB (comando en docs/LOCAL-ANDROID.md) y volvé a abrir el navegador.";
-}
-
-function avisoCierresAndroidViejo(release: string): string {
-  const mayor = Number.parseInt(release, 10);
-  if (!Number.isFinite(mayor) || mayor >= 12) return "";
-  return "Android 9–11 no tiene el «phantom process killer»: el cierre suele ser poca memoria o una caída de Chromium. Probá «Probar verificación liviana (mbasic)», cerrá otras apps y revisá el diagnóstico.";
-}
-
-/** Páginas que ya tienen enganchados los manejadores de vida/muerte. */
-const paginasEnlazadas = new WeakSet<Page>();
-
-function recordarUrl(live: LiveSession, url: string): void {
-  if (!urlNavegable(url)) return;
-  live.lastUrl = url;
-  store.lastUrl = url;
-}
-
-/**
- * Página activa: la que se muestra en el panel y recibe toques/texto.
- * Facebook puede abrir la comprobación en otra pestaña o ventana; la app
- * tiene que seguirla, no quedarse mirando la pestaña vieja. Si la
- * comprobación se cierra (o se cae su render), se vuelve a la que siga
- * viva en vez de cerrar todo el navegador.
- */
-function adoptarPagina(live: LiveSession, page: Page): void {
-  if (store.live !== live) return;
-  live.page = page;
-  live.cdp = undefined;
-  recordarUrl(live, urlDe(page));
-
-  if (paginasEnlazadas.has(page)) return;
-  paginasEnlazadas.add(page);
-
-  page.on("framenavigated", (frame) => {
-    if (frame === page.mainFrame()) recordarUrl(live, frame.url());
-  });
-  page.on("crash", () => {
-    diag("pagina-crash", { url: urlDe(page), ...sampleMemory() });
-    if (store.live === live && live.page === page) {
-      void recuperarPagina(live, "crash");
-    }
-  });
-  page.on("close", () => {
-    diag("pagina-cerrada", { url: urlDe(page), ...sampleMemory() });
-    if (store.live === live && live.page === page) {
-      void recuperarPagina(live, "cierre");
-    }
-  });
-}
-
-/**
- * Rehace la página activa tras un cierre o un crash del render. No cierra
- * el contexto: la verificación de Facebook puede haberse mudado a otra
- * pestaña y hay que conservarla. Si no queda ninguna, se crea una nueva y
- * se vuelve a la última URL (el checkpoint incluido).
- */
-async function recuperarPagina(
-  live: LiveSession,
-  motivo: string
-): Promise<void> {
-  if (store.live !== live || live.recovering) return;
-  const disparadora = live.page;
-  const intento = (live.pageRecoveries ?? 0) + 1;
-  live.pageRecoveries = intento;
-  live.recovering = true;
-  const url = live.lastUrl || store.lastUrl || FACEBOOK_HOME;
-  diag("pagina-recuperacion", { motivo, intento, url });
-
-  try {
-    if (intento > 10) {
-      diag("pagina-recuperacion-agotada", { motivo, intento });
-      return;
-    }
-
-    let siguiente = live.context
-      .pages()
-      .find(
-        (p) => p !== disparadora && !p.isClosed() && urlNavegable(urlDe(p))
-      );
-
-    if (!siguiente) {
-      siguiente = await live.context.newPage();
-    }
-
-    // Si mientras tanto Facebook abrió la pestaña de la comprobación, esa
-    // manda: no hay que taparla con una página recuperada.
-    if (live.page !== disparadora && live.page !== siguiente) return;
-
-    adoptarPagina(live, siguiente);
-    if (live.page !== siguiente) return;
-
-    if (urlNavegable(url) && urlDe(siguiente) !== url) {
-      await siguiente
-        .goto(url, { waitUntil: "domcontentloaded", timeout: 45000 })
-        .catch(() => {});
-    }
-    await siguiente.waitForTimeout(1200);
-    // Si la página rehecha aguanta un minuto, se limpia el contador para
-    // que un cierre aislado mañana no agote el tope anti-bucle.
-    setTimeout(() => {
-      if (
-        store.live === live &&
-        live.page === siguiente &&
-        !siguiente.isClosed()
-      ) {
-        live.pageRecoveries = 0;
-      }
-    }, 60000);
-  } catch (error) {
-    diag("pagina-recuperacion-error", { motivo, error: String(error) });
-  } finally {
-    if (store.live === live) live.recovering = false;
-  }
-}
 
 export function isBrowserRunning(): boolean {
   return store.live !== null;
@@ -470,37 +273,12 @@ export function getLivePage(): Page | null {
   return store.live?.page ?? null;
 }
 
-/** Navega la página activa (login liviano, volver a Facebook, etc.). */
-export async function browserGoto(url: string): Promise<boolean> {
-  if (!store.live) return false;
-  const live = store.live;
-  if (live.page.isClosed()) {
-    void recuperarPagina(live, "goto-pagina-cerrada");
-    return false;
-  }
-  try {
-    await live.page.goto(url, {
-      waitUntil: "domcontentloaded",
-      timeout: 45000,
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export async function startBrowser(manual = true): Promise<BrowserStatus> {
   if (store.live) return getBrowserStatus();
   if (manual) {
     store.stopRequested = false;
     store.relaunchCount = 0;
-    store.checkpointCrashes = 0;
   }
-
-  // En Android, el sistema mata procesos hijos que gastan CPU cuando la
-  // app está en segundo plano. El wake lock mantiene viva la sesión
-  // mientras el dueño mira el panel desde otro navegador.
-  await asegurarWakeLock();
 
   // Modo navegador VISIBLE (Termux:X11): si hay una URL de CDP
   // configurada, la app se conecta al Chromium que el usuario abrió en
@@ -513,9 +291,7 @@ export async function startBrowser(manual = true): Promise<BrowserStatus> {
       const browser = await chromium.connectOverCDP(cdpUrl);
       const context = browser.contexts()[0];
       const page = context.pages()[0] || (await context.newPage());
-      const live: LiveSession = { context, page, external: true, browser };
-      store.live = live;
-      adoptarPagina(live, page);
+      store.live = { context, page, external: true, browser };
       browser.on("disconnected", () => {
         if (store.live?.browser === browser) store.live = null;
       });
@@ -584,42 +360,6 @@ export async function startBrowser(manual = true): Promise<BrowserStatus> {
     }
   }
 
-  const android = esAndroid();
-  const release = await androidRelease();
-  const android12 = android && Number.parseInt(release, 10) >= 12;
-  // El modo conservador desactiva el modo suave (Android 12+), pero no
-  // vuelve a prender el aislamiento de sitio: en un teléfono débil el
-  // iframe de la comprobación estrena un proceso y muere ahí. En
-  // Android <12 no hay phantom process killer; el modo conservador
-  // automático queda sólo como diagnóstico y se puede forzar con
-  // BROWSER_CONSERVADOR=1 (o apagar con =0).
-  const conservadorEnv = process.env.BROWSER_CONSERVADOR;
-  const modoConservador =
-    conservadorEnv === "1" ||
-    (conservadorEnv !== "0" &&
-      !manual &&
-      !android12 &&
-      store.checkpointCrashes >= 2);
-  // En Android el aislamiento de sitio es lo que hace que el iframe
-  // cruzado de la comprobación de Facebook estrene un proceso nuevo. En
-  // un teléfono débil ese proceso extra es el que muere, así que se
-  // mantiene desactivado también en modo conservador. Se puede apagar
-  // con BROWSER_SIN_AISLAMIENTO=0 (o forzar en PC con =1).
-  const sinAislamiento =
-    process.env.BROWSER_SIN_AISLAMIENTO === "1" ||
-    (android && process.env.BROWSER_SIN_AISLAMIENTO !== "0");
-  // Modo suave: mismo objetivo por otra vía (sin zygote, un solo
-  // renderizador y agrupado por sitio). Solo por defecto en Android 12+,
-  // donde existe el phantom process killer; en Android 9 no se usa salvo
-  // que se pida con BROWSER_SUAVE=1. Se apaga con BROWSER_SUAVE=0.
-  const suave =
-    process.env.BROWSER_SUAVE === "1" ||
-    (!modoConservador &&
-      android12 &&
-      process.env.BROWSER_SUAVE !== "0");
-  const urlInicial =
-    process.env.BROWSER_URL_INICIAL || store.lastUrl || FACEBOOK_HOME;
-
   const { chromium } = await import("playwright-core");
   const context = await chromium.launchPersistentContext(getProfileDir(), {
     executablePath: executable || undefined,
@@ -669,32 +409,37 @@ export async function startBrowser(manual = true): Promise<BrowserStatus> {
             "--disable-software-rasterizer",
           ]
         : []),
-      // Sin aislamiento de sitio: la comprobación de Facebook vive en
-      // un iframe cruzado; con site isolation activo Chromium levanta un
-      // proceso aparte y Android 12+ lo mata en plena verificación. Al
-      // desactivarlo, el iframe corre en el renderizador de la página.
-      ...(sinAislamiento
-        ? [
-            "--disable-site-isolation-trials",
-            "--disable-features=IsolateOrigins,site-per-process,SitePerProcessAndroid,IsolateOriginsAndroid",
-          ]
-        : []),
-      // EnforceSameDocumentOriginInvariants es la feature que causó el
-      // «Aw Snap» al loguear en Facebook en Chrome 153 (crbug 549229687);
-      // desactivarla es una red de seguridad para builds viejos de
-      // Termux. Va aparte del aislamiento de sitio para que el modo
-      // conservador no la pierda.
-      ...(android
-        ? ["--disable-features=EnforceSameDocumentOriginInvariants"]
-        : []),
-      // Modo suave (BROWSER_SUAVE=1, activo por defecto en Android 12+):
-      // la muerte llega ~2 s después de que Chromium levanta un proceso
-      // nuevo para la comprobación. Achica el modelo de procesos — sin
-      // zygote (cada hijo arranca limpio), un solo renderizador y
-      // agrupado por sitio — para que la comprobación reuse el proceso
-      // existente en vez de estrenar uno. Se apaga con BROWSER_SUAVE=0.
-      ...(suave
+      // Modo suave (BROWSER_SUAVE=1): la muerte llega ~2 s después de
+      // que Chromium levanta un proceso nuevo para la comprobación
+      // (el iframe cruzado de la verificación, con aislamiento de
+      // sitio). Este modo achica el modelo de procesos — sin zygote
+      // (cada hijo arranca limpio), un solo renderizador y agrupado
+      // por sitio — para que la comprobación reuse el proceso
+      // existente en vez de estrenar uno. Se activa por entorno:
+      // se prueba sin recompilar.
+      ...(SUAVE
         ? ["--no-zygote", "--renderer-process-limit=1", "--process-per-site"]
+        : []),
+      // Modo sin aislamiento de sitio (BROWSER_SIN_AISLAMIENTO=1):
+      // ruta distinta al modo suave, no otro ajuste del mismo.
+      // El modo suave achica el modelo de procesos pero NO apaga el
+      // aislamiento de sitio: el iframe de verificación es de otro
+      // origen, así que Chromium igual exige un proceso dedicado
+      // para él (ni --renderer-process-limit=1 ni --process-per-site
+      // lo impiden: el aislamiento manda sobre el límite), y en
+      // este Chromium de 32 bits ese nuevo proceso es justo donde
+      // muere el navegador ~2 s después. Este flag apaga el
+      // aislamiento: el iframe cruzado se renderiza en el proceso
+      // del renderer que ya existe y nunca se levanta uno nuevo.
+      // Se combina con el modo suave (BROWSER_SUAVE=1) para que el
+      // resto del modelo de procesos siga siendo mínimo. OJO de
+      // seguridad: sin aislamiento, una página maliciosa podría leer
+      // datos de otro origen en el mismo proceso; aquí el navegador
+      // solo abre Facebook con la sesión de Fabian, así que el
+      // riesgo aceptado es acotado. Se activa por entorno, sin
+      // recompilar; el diagnóstico registra si estaba activo.
+      ...(SIN_AISLAMIENTO
+        ? ["--disable-site-isolation-trials"]
         : []),
       // Con diagnóstico activo, Chromium deja su propio registro en
       // .data/chromium.log (errores nativos, crashpad, GPU). OJO:
@@ -715,89 +460,53 @@ export async function startBrowser(manual = true): Promise<BrowserStatus> {
     ],
   });
 
-  const launchedAt = Date.now();
   const page = context.pages()[0] || (await context.newPage());
-  const live: LiveSession = { context, page };
-  store.live = live;
-  adoptarPagina(live, page);
-
-  // Facebook puede abrir la comprobación en una pestaña/ventana nueva:
-  // se adopta como activa y se sigue. Si esa pestaña se cierra, la
-  // recuperación vuelve a la que siga viva (o rehace una).
-  context.on("page", (nueva) => {
-    if (store.live !== live) return;
-    diag("pagina-nueva", { url: urlDe(nueva) });
-    adoptarPagina(live, nueva);
-  });
+  store.live = { context, page };
 
   // Diagnóstico: eventos de vida/muerte y curva de memoria cada 5 s.
   diag("lanzado", {
-    commit: await commitActual(),
-    android: release,
-    android12,
-    modoConservador,
-    checkpointCrashes: store.checkpointCrashes,
-    node: process.version,
-    arch: process.arch,
-    wakeLock: store.wakeLockHeld,
     ejecutable: executable,
     jitless: process.env.BROWSER_JITLESS === "1",
     memoriaBaja: process.env.BROWSER_LOW_MEMORY === "1",
-    suave,
-    sinAislamiento,
-    urlInicial,
+    suave: SUAVE,
+    sinAislamiento: SIN_AISLAMIENTO,
     debug: process.env.BROWSER_DEBUG === "1",
     ...sampleMemory(),
   });
-  // La curva de memoria cada 5 s es útil para diagnosticar, pero en un
-  // teléfono débil leer /proc y escribir la bitácora compite con
-  // Chromium. Se activa sólo con BROWSER_DIAG=1; los eventos de cierre
-  // igual guardan una foto de memoria.
-  if (process.env.BROWSER_DIAG === "1") {
-    live.sampler = setInterval(() => {
-      try {
-        diag("memoria", { url: urlDe(live.page), ...sampleMemory() });
-      } catch {
-        /* el muestreo nunca rompe la sesión */
-      }
-    }, 5000);
-  }
+  page.on("crash", () => {
+    diag("pagina-crash", { url: page.url(), ...sampleMemory() });
+  });
+  store.live.sampler = setInterval(() => {
+    try {
+      diag("memoria", { url: page.url(), ...sampleMemory() });
+    } catch {
+      /* el muestreo nunca rompe la sesión */
+    }
+  }, 5000);
 
   context.on("close", () => {
-    const vivioMs = Date.now() - launchedAt;
     diag("contexto-cerrado", {
       reaperturas: store.relaunchCount,
-      vivioMs,
-      checkpointCrashes: store.checkpointCrashes,
       ...sampleMemory(),
     });
-    if (live.sampler) clearInterval(live.sampler);
-    if (store.live?.context === context) store.live = null;
-    if (store.lastUrl?.includes("/checkpoint")) {
-      store.checkpointCrashes++;
+    if (store.live?.context === context && store.live.sampler) {
+      clearInterval(store.live.sampler);
     }
-    // Una sesión que duró un minuto cuenta como estable: el contador de
-    // reaperturas se limpia para no agotar el tope entre días.
-    if (vivioMs > 60000) store.relaunchCount = 0;
+    if (store.live?.context === context) store.live = null;
     // Cierre inesperado (Chromium se cae en el teléfono con las páginas
-    // pesadas de comprobación): se reabre solo y retoma la última URL,
-    // incluso a mitad de una comprobación. Backoff creciente y tope.
-    if (!store.stopRequested && store.relaunchCount < 8) {
+    // pesadas de comprobación): se reabre solo y vuelve a Facebook. El
+    // perfil guarda la sesión, así que retoma donde estaba — incluso a
+    // mitad de una comprobación. Con tope para no entrar en bucle.
+    if (!store.stopRequested && store.relaunchCount < 6) {
       store.relaunchCount++;
-      const espera = Math.min(
-        1500 * 2 ** (store.relaunchCount - 1),
-        15000
-      );
       setTimeout(() => {
-        if (!store.stopRequested && !store.live) {
-          startBrowser(false).catch(() => {});
-        }
-      }, espera);
+        startBrowser(false).catch(() => {});
+      }, 1500);
     }
   });
 
-  await live.page
-    .goto(urlInicial, {
+  await page
+    .goto(URL_INICIAL, {
       waitUntil: "domcontentloaded",
       timeout: 45000,
     })
@@ -808,44 +517,34 @@ export async function startBrowser(manual = true): Promise<BrowserStatus> {
 
 export async function stopBrowser(): Promise<void> {
   store.stopRequested = true;
+  if (!store.live) return;
   const live = store.live;
   store.live = null;
-  if (live?.sampler) clearInterval(live.sampler);
-  if (live?.external) {
+  if (live.external) {
     // Navegador visible del usuario: la app solo se desconecta; la
     // ventana sigue abierta y es de él.
     await live.browser?.close().catch(() => {});
-    await liberarWakeLock();
     return;
   }
-  if (live) await live.context.close().catch(() => {});
-  await liberarWakeLock();
+  await live.context.close().catch(() => {});
 }
 
 export async function browserScreenshot(): Promise<Buffer | null> {
   if (!store.live) return null;
-  const live = store.live;
-  // La comprobación puede haber quedado en otra pestaña: si hay una con
-  // /checkpoint, esa manda. Si la activa murió, se rehace sin cerrar el
-  // contexto (cerrarlo mataba la pestaña de la verificación).
-  const checkpoint = live.context
-    .pages()
-    .find((p) => !p.isClosed() && urlDe(p).includes("/checkpoint"));
-  if (checkpoint && checkpoint !== live.page) {
-    adoptarPagina(live, checkpoint);
-  } else if (live.page.isClosed()) {
-    void recuperarPagina(live, "captura-pagina-cerrada");
+  if (store.live.page.isClosed()) {
+    // La página murió pero el contexto sigue: se fuerza el cierre para
+    // que el manejador reabra el navegador solo.
+    const { context } = store.live;
+    store.live = null;
+    context.close().catch(() => {});
     return null;
   }
   // JPEG calidad 80: mucho más liviano que el PNG para capturar seguido en
   // un teléfono débil, y con nitidez suficiente para leer un captcha
   // (lección de Pulse OS: con calidad baja el captcha no se distinguía).
-  return live.page.screenshot({ type: "jpeg", quality: 80 }).catch(() => {
-    if (live.page.isClosed()) {
-      void recuperarPagina(live, "captura-error");
-    }
-    return null;
-  });
+  return store.live.page
+    .screenshot({ type: "jpeg", quality: 80 })
+    .catch(() => null);
 }
 
 /**
@@ -1027,37 +726,9 @@ export async function browserHold(
 
 async function liveStatus(): Promise<BrowserStatus> {
   const checkedAt = new Date().toISOString();
-  const live = store.live!;
-  const { context } = live;
+  const { context, page } = store.live!;
+  const url = page.url();
 
-  // La comprobación puede vivir en otra pestaña que la activa. Se busca
-  // primero ahí; si la activa se cerró, se adopta cualquier otra viva.
-  const checkpointPage = context
-    .pages()
-    .find((p) => !p.isClosed() && urlDe(p).includes("/checkpoint"));
-  let page = live.page;
-  if (checkpointPage && checkpointPage !== page) {
-    adoptarPagina(live, checkpointPage);
-    page = checkpointPage;
-  } else if (page.isClosed()) {
-    const otra = context.pages().find((p) => !p.isClosed());
-    if (otra) {
-      adoptarPagina(live, otra);
-      page = otra;
-    } else {
-      void recuperarPagina(live, "estado-pagina-cerrada");
-      return {
-        state: "no-verificable",
-        detail: "Se cerró la página del navegador; la app la está rehaciendo.",
-        browserAvailable: true,
-        hasSavedSession: true,
-        running: true,
-        checkedAt,
-      };
-    }
-  }
-
-  const url = urlDe(page);
   const cookies = await context
     .cookies("https://www.facebook.com")
     .catch(() => []);
@@ -1072,7 +743,7 @@ async function liveStatus(): Promise<BrowserStatus> {
     return {
       state: "checkpoint",
       detail:
-        "Facebook pidió confirmar que sos una persona real. Resolvelo en la pantalla del navegador: si la página se cierra, la app la reabre sola en el mismo paso.",
+        "Facebook pidió confirmar que sos una persona real. Resolvelo en la pantalla del navegador.",
       browserAvailable: true,
       hasSavedSession: true,
       running: true,
@@ -1081,10 +752,6 @@ async function liveStatus(): Promise<BrowserStatus> {
   }
 
   if (hasUserCookie) {
-    if (store.live === live) {
-      store.checkpointCrashes = 0;
-      store.relaunchCount = 0;
-    }
     return {
       state: "conectado",
       detail: "Sesión activa en Facebook.",
@@ -1130,18 +797,9 @@ export async function getBrowserStatus(): Promise<BrowserStatus> {
   const executable = findChromium();
 
   if (hasSavedSession) {
-    const release = await androidRelease();
-    const aviso =
-      esAndroid() && release
-        ? avisoProcesosAndroid(release) || avisoCierresAndroidViejo(release)
-        : "";
-    const detail =
-      store.checkpointCrashes >= 2 && aviso
-        ? `El navegador se cerró ${store.checkpointCrashes} veces durante la comprobación. ${aviso}`
-        : "Hay una sesión guardada. Abrí el navegador para usarla.";
     return {
       state: "detenido",
-      detail,
+      detail: "Hay una sesión guardada. Abrí el navegador para usarla.",
       browserAvailable: Boolean(executable),
       hasSavedSession,
       running: false,
